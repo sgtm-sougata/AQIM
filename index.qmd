@@ -1,0 +1,738 @@
+---
+title: "AQIM"
+toc: true
+number-sections: true
+number-depth: 2
+format:
+  # pdf:
+  #   lof: true
+  #   lot: true
+  #   prefer-html: true
+  html:
+    code-fold: true
+    toc-location: right
+    comments:
+      hypothesis: True
+---
+
+```{r warning=FALSE, message=FALSE, echo=FALSE}
+# source("AQIM_R_2024-06-20_0632.r")
+
+
+
+# date_col <- str_subset(colnames(data), "date", negate = FALSE)
+# data |> mutate(across(all_of(date_col), ~ymd(.))) -> data
+# 
+# exclude = read.csv("AQIM EXCLUDED MRS.csv")
+# event_status = read.csv("study_event_status.csv")
+# event_status = event_status %>% 
+#   mutate(record_id = trimws(record_id, which = "both"))
+# 
+# data1 <- left_join(data, exclude, by ="record_id")
+# data2 <- left_join(data1, event_status, by="record_id")
+```
+
+```{r message=FALSE, warning=FALSE}
+
+library(tidyverse)
+library(gtsummary)
+library(consort)
+library(Gmisc)
+library(lubridate)
+library(ggsurvfit)
+library(reactable)
+
+#!/usr/bin/env Rscript
+base_dir <- getwd()
+env_file <- ".Renviron"
+env_path <- pathJoin(base_dir, env_file)
+readRenviron(env_path)
+
+token <- Sys.getenv("token")
+url <- Sys.getenv("url")
+
+formData <- list("token"=token,
+    content='record',
+    action='export',
+    format='csv',
+    type='flat',
+    csvDelimiter='',
+    rawOrLabel='label',
+    rawOrLabelHeaders='raw',
+    exportCheckboxLabel='false',
+    exportSurveyFields='false',
+    exportDataAccessGroups='false',
+    returnFormat='json'
+)
+response <- httr::POST(url, body = formData, encode = "form")
+data <- httr::content(response)
+
+date_col <- str_subset(colnames(data), "date", negate = FALSE)
+data |> mutate(across(all_of(date_col), ~ymd(.))) -> data
+
+exclude = read.csv("AQIM EXCLUDED MRS.csv")
+event_status = read.csv("study_event_status.csv")
+event_status = event_status %>% 
+  mutate(record_id = trimws(record_id, which = "both"))
+
+data1 <- left_join(data, exclude, by ="record_id")
+data2 <- left_join(data1, event_status, by="record_id")
+frontline_treatment <- read.csv("frontline treatment duration - frontline.csv")
+```
+
+```{r fig.width=12, fig.height=10}
+data2 %>% mutate(
+  cause = ifelse(regd_for_palliation_only =="Yes", "palliative", cause),
+  cause = ifelse(single_opd_visit == "Yes", "single visit", cause),
+  cause = ifelse(regd_for_chemo_only =="Yes", "chemo only", cause), 
+  cause = ifelse(regd_for_fu_only =="Yes", "followUp only", cause),
+  cause = if_else(age_yr >= 21, "age >= 21", cause),
+  treatment_continue = if_else(treatment_abandonment != "Yes", "Yes", NA_character_),
+  survival_status = case_when(
+  treatment_abandonment == "No" & dead == "2. no" ~ "Alive",
+  treatment_abandonment == "No" & dead =="1. yes" ~ "Dead",
+  TRUE ~ NA_character_),
+  survival_missing= if_else(is.na(dead), "Survival Status Missing", NA_character_)) -> newdata
+
+
+consort_plot(newdata,
+             orders = c(record_id = "Population", 
+                        cause = "Excluded", 
+                        study_event_status = "Eligible",
+                        treatment_continue = "Treatment Continued at TMC",
+                        survival_status = "Survival Status",
+                        survival_missing = "Survival Status Missing"
+                        ),
+             side_box = c("cause", "survival_status"),
+             allocation = "study_event_status",
+             cex = 1.4)
+```
+
+```{r}
+final_data <- newdata %>% filter(is.na(cause))
+```
+
+# General Information
+
+## Demography
+
+```{r}
+final_data %>% select(age_yr:date_of_regn) %>% tbl_summary()
+```
+
+## Symptoms
+
+```{r}
+final_data %>% select(headache:neurocognitive_symptoms) %>% tbl_summary()
+```
+
+## Symptoms based on study
+
+```{r}
+final_data %>% select(headache:neurocognitive_symptoms, study_event_status) %>% 
+  tbl_summary(by=study_event_status)
+```
+
+## Time to diagnostic mri
+
+```{r}
+final_data %>% select(date_symptom_onset, date_first_mri) %>% 
+  tbl_summary()
+```
+
+## Surgery details
+
+```{r}
+final_data %>% select(record_id, date_of_regn, date_surgery: postop_bleed_infarct) %>% 
+  mutate(surgery_to_tmc_reg = interval(date_surgery, date_of_regn)/ddays(1)) -> surgery_info 
+  
+surgery_info %>% select(-record_id) %>% tbl_summary()
+
+
+surgery_info %>% select(record_id, date_of_regn, date_surgery) %>% mutate(regn_to_surgery = interval(date_surgery, date_of_regn)/ddays(1)) %>% filter(regn_to_surgery <0) %>% reactable()
+```
+
+```{r}
+surgery_info %>% 
+  ggplot(aes(x=1:nrow(surgery_info), y = surgery_to_tmc_reg)) +
+  geom_col() +
+  labs(x = "Patients", y = "Surgery to register in TMC (days)") 
+```
+
+## Pathology, histology and molecular class
+
+```{r}
+final_data %>% select(institute_review_of_pathology,histological_type, diagnosis_before_2016:molecularly_defined) %>% tbl_summary()
+```
+
+## m chang stage, risk, clinical trial enrolment, protocol followed
+
+```{r}
+final_data %>% select(chang_stage,final_risk,trial_frontline,trial_salvage,protocol_name, protocol_followed) %>% tbl_summary()
+```
+
+## Radiotherapy
+
+```{r}
+final_data %>% select(age_at_upfront_rt:rt_admission) %>% 
+  tbl_summary()
+```
+
+```{r}
+final_data %>% select(record_id, name, date_rt_start:rt_admission) %>%
+  select(- dose_other_boost) %>% 
+  filter_all(any_vars(is.na(.))) %>% reactable(., filterable = TRUE)
+```
+
+```{r}
+final_data %>% select(date_of_regn:rt_admission) %>% 
+  tbl_summary()
+```
+
+## Systemic therapy
+
+```{r}
+final_data %>% select(chemo_regimen:ahsct) %>% 
+  filter(!is.na(chemo_start_date)) %>% 
+  tbl_summary()
+```
+
+```{r}
+final_data %>% select(record_id, name, chemo_regimen:ahsct) %>% 
+  filter_all(any_vars(is.na(.))) %>% reactable(., filterable = TRUE)
+```
+
+## chemo_intensity_delivered
+
+```{r}
+library(dplyr)
+library(reactable)
+final_data %>% select(record_id, name, chemo_intensity_delivered) %>% 
+  filter(chemo_intensity_delivered <=5) %>% reactable(., filterable = TRUE)
+```
+
+## Followup
+
+```{r}
+final_data %>% select(date_last_followup:any_other_toxicity_description) %>% 
+  tbl_summary()
+```
+
+```{r}
+final_data %>% select(record_id, name, date_last_followup:any_other_toxicity) %>%
+  select(-c(date_of_progression, date_of_pall_care_referral, date_of_death)) %>% 
+  filter_all(any_vars(is.na((.)))) %>% reactable(., filterable = TRUE)
+  
+```
+
+## Duration of date of progression and palliative care
+
+```{r}
+final_data %>% select(record_id,date_of_progression, date_of_pall_care_referral) %>% 
+  filter(!is.na(date_of_progression)) %>% 
+  mutate(duration_of_progression_ref_pall = interval(date_of_progression, date_of_pall_care_referral)/ddays(1)) %>% 
+  reactable(., filterable = TRUE)
+```
+
+## Salvage treatment
+
+```{r}
+final_data %>% select(any_salvage_treatment:salvage_chemo) %>% 
+  tbl_summary()
+```
+
+```{r}
+final_data %>% select(record_id,name,any_salvage_treatment:salvage_chemo) %>% 
+  select(-c(salvage_surgery_date, salvage_rert_start_date, salvage_rert_end_date)) %>% 
+  filter_all(any_vars(is.na(.))) %>% reactable(., filterable = TRUE)
+```
+
+# Adherence to the QI
+
+## Diagnosis
+
+### I1: Time to diagnostic mri
+
+Time interval to diagnostic MRI - Defined as the time interval of symptoms before the MRI was done. If MRI is not done then this indicator would be marked as missing.
+
+```{r}
+final_data %>% select(record_id, date_symptom_onset, date_first_mri) %>% 
+  mutate(time_to_diagnostic_mri = interval(date_symptom_onset, date_first_mri)/dweeks(1)) %>% 
+  mutate(time_to_diagnostic_mri_weeks = if_else(time_to_diagnostic_mri > 4, ">4 weeks", "<=4 weeks")) -> time_to_diagnostic
+
+time_to_diagnostic %>%
+  select(time_to_diagnostic_mri, time_to_diagnostic_mri_weeks) %>%
+  tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+
+```{r}
+time_to_diagnostic %>% 
+  ggplot(aes(x=1:nrow(time_to_diagnostic), y = time_to_diagnostic_mri)) +
+  geom_col() +
+  labs(x = "Patients", y = "Time to diagnostic MRI (weeks)") +
+  geom_hline(yintercept = 4, linetype = "dashed", color = "red") +
+  annotate("text", x = 40, y = 90, label = "--- 4 Weeks", color = "red")
+```
+
+```{r}
+time_to_diagnostic %>% reactable(., filterable = TRUE)
+```
+
+### I2: Time to initial surgery
+
+Time to initial surgery - Defined as the time between the MRI and the initial surgery. If MRI was not done or surgery not done, this indicator will be marked as missing.
+
+```{r}
+final_data %>% select(record_id, date_first_mri, date_surgery) %>% 
+  mutate(time_to_initia_surgery_mri = interval(date_first_mri, date_surgery)/ddays(1)) %>% 
+  mutate(time_to_initia_surgery_mri_weeks = if_else(time_to_initia_surgery_mri > 4, ">4 days", "<=4 days")) -> time_to_initia_surgery
+
+time_to_initia_surgery %>% select(time_to_initia_surgery_mri, time_to_initia_surgery_mri_weeks) %>% 
+  tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+
+time_to_initia_surgery %>% select(record_id, time_to_initia_surgery_mri) %>% filter(time_to_initia_surgery_mri <0) %>% reactable(.)
+```
+
+```{r}
+time_to_initia_surgery %>% 
+  ggplot(aes(x=1:nrow(time_to_initia_surgery), y = time_to_initia_surgery_mri)) +
+  geom_col() +
+  labs(x = "Patients", y = "Time to initial surgery (Days)") +
+  geom_hline(yintercept = 4, linetype = "dashed", color = "red") +
+  annotate("text", x = 40, y = 70, label = "--- 4 Days", color = "red")
+```
+
+```{r}
+time_to_initia_surgery %>% reactable(., filterable = TRUE)
+```
+
+### I3: Reviewed at pathology laboratory
+
+Percentage of samples which have been reviewed at pathology laboratory at Tata Medical Center or other tertiary care institutes
+
+```{r}
+final_data %>% select(institute_review_of_pathology) %>% tbl_summary()
+```
+
+### I4: Molecular markers done.
+
+Percentage of samples which have a basic set of molecular markers done. The set of molecular markers would include TP53 mutation, C-MYC and N-MYC FISH profile. This will be applicable for patients treated on or after 2016 as molecular profiling became standard after publication of the WHO classification after 2016.
+
+```{r}
+final_data %>% select(molecular_markers_done, diagnosis_before_2016) %>% 
+  mutate(diagnosis_timepoint = if_else(diagnosis_before_2016 == "Yes", "diagnosis_before_2016", "diagnosis_after_2016")) %>% select(-diagnosis_before_2016) %>% 
+  tbl_summary(by = diagnosis_timepoint)
+```
+
+## Global strategy
+
+## Management
+
+### I9: Gross total resection (GTR)
+
+Percentage of patients achieving a gross total resection (GTR). Gross total resection is defined as absence of residual disease on postoperative imaging
+
+```{r}
+final_data %>% select(extent_of_resection) %>% tbl_summary()
+```
+
+### I10: Time to start radiotherapy after surgery
+
+Time to start radiotherapy on or within 40 days after surgery. This will be calculated as the interval between the date of surgery and the date of start of radiotherapy.
+
+```{r}
+final_data %>% select(record_id, name, date_surgery, date_rt_start) %>% 
+  mutate(surgery_to_rt_date_diff = interval(date_surgery, date_rt_start)/ddays(1),
+         surgery_to_rt_days = ifelse(surgery_to_rt_date_diff <= 40, "<= 40 days", "> 40 days")) -> time_to_start_radiotherapy 
+
+time_to_start_radiotherapy %>% select(surgery_to_rt_date_diff, surgery_to_rt_days) %>% 
+  tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+
+```{r}
+time_to_start_radiotherapy %>% 
+  ggplot(aes(x=1:nrow(time_to_start_radiotherapy), y = surgery_to_rt_date_diff)) +
+  geom_col() +
+  labs(x = "Patients", y = "Surgery to Radiotherapy (Days)") +
+  geom_hline(yintercept = 40, linetype = "dashed", color = "red") +
+  annotate("text", x = 45, y = 310, label = "--- 40 Days", color = "red")
+```
+
+```{r}
+time_to_start_radiotherapy %>%  reactable(., filterable = TRUE)
+```
+
+### I11: Time to start chemotherapy after surgery
+
+Time to start chemotherapy after surgery. This will be applicable only if the treatment plan includes the use of chemotherapy. This will be calculated as the interval in days between the date of the surgery to the date of start of chemotherapy.
+
+```{r}
+final_data %>% select(record_id, name, date_surgery, chemo_start_date) %>% 
+  mutate(surgery_to_chemo_date_diff = interval(date_surgery, chemo_start_date)/ddays(1),
+         surgery_to_chemo_days = if_else(surgery_to_chemo_date_diff <= 31, "<= 31 days", "> 31 days"))-> time_to_start_chemotherapy
+```
+
+```{r}
+time_to_start_chemotherapy %>% select(surgery_to_chemo_date_diff, surgery_to_chemo_days) %>% 
+  tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+
+```{r}
+time_to_start_chemotherapy %>% reactable(., filterable = TRUE)
+```
+
+```{r}
+time_to_start_chemotherapy %>% 
+  ggplot(aes(x=1:nrow(time_to_start_chemotherapy), y = surgery_to_chemo_date_diff)) +
+  geom_col() +
+  labs(x = "Patients", y = "Surgery to Chemotherapy (Days)") +
+  geom_hline(yintercept = 31, linetype = "dashed", color = "red") +
+  annotate("text", x = 45, y = 310, label = "--- 31 Days", color = "red")
+```
+### I11: Time to start chemotherapy after radiotherapy
+```{r}
+final_data %>% select(record_id, name, date_rt_end, chemo_start_date) %>% 
+  mutate(radiation_to_chemo_date_diff = interval(date_rt_end, chemo_start_date)/ddays(1)) %>% 
+  mutate(radiation_to_chemo_date_diff = ifelse(radiation_to_chemo_date_diff < 0, NA_integer_, radiation_to_chemo_date_diff)) -> radiation_to_chemo_duration
+
+radiation_to_chemo_duration %>% select(radiation_to_chemo_date_diff) %>% 
+  tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+```{r}
+radiation_to_chemo_duration %>% 
+  ggplot(aes(x=1:nrow(radiation_to_chemo_duration), y = radiation_to_chemo_date_diff)) +
+  geom_col() +
+  labs(x = "Patients", y = "Radiation to Chemotherapy (Days)") +
+  geom_hline(yintercept = 42, linetype = "dashed", color = "red") +
+  annotate("text", x = 45, y = 100, label = "--- 42 Days", color = "red")
+```
+
+
+### I12: Front line treatment duration
+
+Front line treatment duration will be defined as the time interval from the date of surgery to the date of completion of the first line treatment. For patients who could not complete the treatment for any reason, this duration will be marked as missing. The duration of overall treatment for these patients will be reported separately.
+
+```{r}
+frontline_treatment %>% select(surgery_to_chemo) %>% tbl_summary()
+```
+
+```{r}
+frontline_treatment %>% 
+  ggplot(aes(x=1:nrow(frontline_treatment), y = surgery_to_chemo)) +
+  geom_col() +
+  labs(x = "Patients", y = "Frontline treatment duration (Days)")
+```
+
+## Surgery to chemo end date
+
+```{r}
+View(final_data %>% select(record_id, name, date_surgery, date_rt_end, chemo_start_date, chemo_end_date,treatment_rel_mortality, date_of_death) %>% mutate(surgery_to_chemo = interval(date_surgery, chemo_end_date)/ddays(1)))
+```
+
+```{r}
+final_data %>% 
+  select(date_surgery, date_rt_start, chemo_start_date, chemo_end_date, date_of_death) %>% 
+  mutate(info = if_else(is.na(date_rt_start), "RT Not known", NA_character_),
+         info = if_else(is.na(chemo_start_date), "Chemo not Start", NA_character_),
+         info = if_else(is.na(chemo_end_date) & is.na(info), "Chemo not end", NA_character_))
+```
+
+### I13: Number of days over which radiotherapy was delivered
+
+Number of days over which radiotherapy was delivered. This would be calculated as the number of days from the start of radiotherapy to that of the end of radiotherapy. Again for patients who have not completed their treatment, this would be marked as missing. However, as before, the duration of overall treatment in these patients will be reported separately.
+
+```{r}
+final_data %>% select(record_id, date_rt_start, date_rt_end) %>% 
+  mutate(rt_duration_days = interval(date_rt_start, date_rt_end)/ddays(1)) -> rt_duration
+```
+
+```{r}
+rt_duration %>% select(rt_duration_days) %>% 
+    tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+
+```{r}
+rt_duration %>% reactable(., filterable = TRUE)
+```
+
+```{r}
+rt_duration %>% 
+  ggplot(aes(x=1:nrow(rt_duration), y = rt_duration_days)) +
+  geom_col() +
+  labs(x = "Patients", y = "Radiotherapy duration (Days)") +
+  geom_hline(yintercept = 43, linetype = "dashed", color = "red") +
+  annotate("text", x = 45, y = 80, label = "--- 43 Days", color = "red")
+```
+
+### I14: Chemotherapy duration
+
+Chemotherapy duration will be calculated as per radiotherapy above. Interval in days between the receipt of the 1st cycle of chemotherapy and the last planned cycle of chemotherapy will be calculated for patients who have completed their planned course of chemotherapy. For patients who could not complete chemotherapy, the overall duration of chemotherapy will be reported separately.
+
+```{r}
+final_data %>% select(record_id, chemo_start_date, chemo_end_date) %>% 
+  mutate(chemo_duraton_months = interval(chemo_start_date, chemo_end_date)/dmonths(1)) -> chemo_duration
+
+
+chemo_duration %>% select(chemo_duraton_months) %>% 
+    tbl_summary(
+    type = all_continuous() ~ "continuous2",
+    statistic = all_continuous() ~ c("{median} ({p25}, {p75})", "{min}, {max}"),
+    missing = "no"
+  )
+```
+
+```{r}
+chemo_duration %>% 
+  ggplot(aes(x=1:nrow(chemo_duration), y = chemo_duraton_months)) +
+  geom_col() +
+  labs(x = "Patients", y = "Chemotherapy duration (Months)") +
+  geom_hline(yintercept = 6.2, linetype = "dashed", color = "red") +
+  annotate("text", x = 45, y = 20, label = "--- 6.2 Months", color = "red")
+```
+
+```{r}
+final_data %>% select(record_id, name, chemo_start_date, chemo_end_date) %>% 
+  filter(is.na(chemo_start_date)) %>% reactable(.)
+```
+
+### I15: Chemotherapy dose intensity modification
+
+Chemotherapy dose intensity modification. Number of patients who have had a deviation from the planned dose intensity of chemotherapy.
+
+```{r}
+final_data %>% select(chemo_10_dose_reduction) %>% tbl_summary()
+```
+
+### I16: Chemotherapy time intensity modifications
+
+```{r}
+final_data %>% select(chemo_delay_1_week) %>% tbl_summary()
+```
+
+### Chemotherapy intensity planned and delivered
+
+```{r}
+#| fig-height: 12
+
+# Create the plot
+final_data %>% 
+  select(chemo_intensity_planned, chemo_intensity_delivered) %>% 
+  mutate(record_id = as.character(1:nrow(.))) %>% 
+  pivot_longer(names_to = "chemo_intensity", values_to = "value", cols = -record_id) %>%
+  # Ensure record_id is numeric for proper ordering
+  mutate(record_id = as.numeric(record_id)) %>% 
+  # Arrange the data to make sure record_id is sorted
+  arrange(record_id) %>% 
+  # Convert record_id to a factor with sorted levels
+  mutate(record_id = factor(record_id, levels = unique(record_id))) %>% 
+  ggplot(aes(x = record_id, y = value, fill = chemo_intensity)) + 
+  geom_bar(stat = "identity",position = position_dodge(width = 0.7), width = 0.7) +
+  theme(legend.position = "bottom") + 
+  labs(x = "Record ID", y="Chemo Cycles", 
+       title = "Chemotherapy intensity planned and delivered") +
+  scale_y_continuous(n.breaks=12)+
+  coord_flip() +
+  scale_fill_manual(values = c("#999999", "#EFC000FF"))
+```
+
+
+## Outcomes
+
+Overall survival will be defined as the interval between the date of registration at the center to the date of date of last follow up. For progression free survival the date of progression will be used for calculating the duration. 
+
+These would be reported for the entire group as well as for the individual risk groups.
+
+```{r}
+final_data %>% select(record_id, final_risk, date_of_regn,dead, date_last_followup, date_of_death) %>% 
+  mutate(last_date_fu_or_death = if_else(is.na(date_of_death), date_last_followup, date_of_death),
+         survival_time_year = interval(date_of_regn, last_date_fu_or_death)/dyears(1)) %>% 
+  filter(dead != "3. not known") -> surv_df
+  
+survfit2(Surv(survival_time_year, dead=="1. yes")~1, data=surv_df) |>  
+ggsurvfit(linetype_aes = T)+
+add_confidence_interval()+
+add_risktable()+
+add_censor_mark() + 
+labs(title = "Overall Survival", x = "Time (Years)")+
+theme_ggsurvfit_KMunicate() +
+scale_y_continuous(limits = c(0, 1)) +
+scale_x_continuous(expand = c(0.02, 0))
+```
+
+```{r}
+survfit2(Surv(survival_time_year, dead=="1. yes")~1, data=surv_df) |> 
+  tbl_survfit(
+  times=c(4,8),
+  label_header = "**{time} Years**"
+  ) %>% 
+  add_p() %>% 
+  add_n() %>% 
+  add_nevent() %>% 
+  modify_caption("**Table Overall Survival Probablity**")
+```
+
+Overall survival of individual risk groups
+
+```{r}
+survfit2(Surv(survival_time_year, dead=="1. yes")~final_risk, data=surv_df) |>  
+ggsurvfit(linetype_aes = T)+
+add_confidence_interval()+
+add_risktable()+
+add_censor_mark() + 
+labs(title = "Overall Survival based on individual risk group", x = "Time (Years)")+
+theme_ggsurvfit_KMunicate() +
+scale_y_continuous(limits = c(0, 1)) +
+scale_x_continuous(expand = c(0.02, 0))
+```
+
+```{r}
+survfit2(Surv(survival_time_year, dead=="1. yes")~final_risk, data=surv_df) |>   
+tbl_survfit(
+  times=c(4,8),
+  label_header = "**{time} Years**"
+  ) %>% 
+  add_p() %>% 
+  add_n() %>% 
+  add_nevent() %>% 
+  modify_caption("**Table Overall Survival based on individual risk group**")
+```
+
+```{r}
+final_data %>% select(treatment_rel_mortality) %>% tbl_summary()
+```
+
+## Progression free survival
+
+Progression free survival : Disease progression at any site or death due to any cause. The duration of survival will be calculated from the date of registration to the date of the event
+
+```{r}
+final_data %>% 
+  select(record_id, date_of_regn, age_yr,date_last_followup, final_risk, date_of_progression, date_of_death) %>% 
+  rowwise() %>% mutate(min_date = min(c_across(date_of_progression:date_of_death), na.rm = TRUE)) %>%
+  ungroup() %>% mutate(progression_event = if_else(min_date == Inf, "Not progress", "progress")) %>% 
+  mutate(min_date = if_else(min_date == Inf, date_last_followup, min_date)) %>% 
+  mutate(progression_time_year = interval(date_of_regn, min_date)/dyears(1)) ->progression_df
+  
+```
+
+```{r}
+survfit2(Surv(progression_time_year, progression_event=="progress")~1, data=progression_df) |>  
+ggsurvfit(linetype_aes = T)+
+add_confidence_interval()+
+add_risktable()+
+add_censor_mark() + 
+labs(title = "Progression Free Survival", x = "Time (Years)")+
+theme_ggsurvfit_KMunicate() +
+scale_y_continuous(limits = c(0, 1)) +
+scale_x_continuous(expand = c(0.02, 0))
+```
+
+```{r}
+survfit2(Surv(progression_time_year, progression_event=="progress")~1, data=progression_df) |>   
+  tbl_survfit(
+  times=c(3,5,8),
+  label_header = "**{time} Years**"
+  ) %>% 
+  add_p() %>% 
+  add_n() %>% 
+  add_nevent() %>% 
+  modify_caption("**Table PFS Probablity**")
+```
+
+#### PFS Based on Risk group
+
+```{r}
+survfit2(Surv(progression_time_year, progression_event=="progress")~final_risk, data=progression_df) |>  
+ggsurvfit(linetype_aes = T)+
+add_confidence_interval()+
+add_risktable()+
+add_censor_mark() + 
+labs(title = "Progression Free Survival", x = "Time (Years)")+
+theme_ggsurvfit_KMunicate() +
+scale_y_continuous(limits = c(0, 1)) +
+scale_x_continuous(expand = c(0.02, 0))
+```
+
+```{r}
+survfit2(Surv(progression_time_year, progression_event=="progress")~final_risk, data=progression_df) |>  
+  tbl_survfit(
+  times=c(3,5,8),
+  label_header = "**{time} Years**"
+  ) %>% 
+  add_p() %>% 
+  add_n() %>% 
+  add_nevent() %>% 
+  modify_caption("**Table PFS Probablity based on risk group**")
+```
+
+#### PFS Based on age (\<3 or \>=3)
+
+```{r}
+progression_df %>% 
+  mutate(age_less_3 = if_else(age_yr<3, "<3", ">=3")) %>% 
+  survfit2(Surv(progression_time_year, progression_event=="progress")~age_less_3, data=.) |>  
+  ggsurvfit(linetype_aes = T)+
+  add_confidence_interval()+
+  add_risktable()+
+  add_censor_mark() + 
+  labs(title = "Progression Free Survival", x = "Time (Years)")+
+  theme_ggsurvfit_KMunicate() +
+  scale_y_continuous(limits = c(0, 1)) +
+  scale_x_continuous(expand = c(0.02, 0))
+```
+
+```{r}
+progression_df %>% 
+  mutate(age_less_3 = if_else(age_yr<3, "<3", ">=3")) %>% 
+  filter(age_less_3 == "<3") %>% reactable(.)
+  
+```
+
+## Long term follow up and end of life care
+
+### I20: Percentage of patients with grade 3 or 4 neurological disorders.
+
+```{r}
+final_data %>% select(grade_3_or_4_neuro) %>% tbl_summary()
+```
+
+### I21: Percentage of patients with grade 3 or 4 endocrine disorders.
+
+```{r}
+final_data %>% select(grade_3_or_4_endo) %>% tbl_summary()
+```
+
+### I22: Percentage of relapsed patients receiving support from the local palliative care unit.
+
+```{r}
+final_data %>% select(pall_referral_given) %>% tbl_summary()
+```
+
+```{r}
+# View(final_data %>% select(record_id, protocol_name))
+# final_data %>% select(record_id,rt_acute_gi_toxicity, rt_acute_pancytopenia) %>% View()
+```
